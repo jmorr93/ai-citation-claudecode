@@ -1,0 +1,320 @@
+# GEO Citation Tracker — Project Outline (Open-Source Template)
+
+A Python toolkit that tracks how often **your brand** (and competitors) get mentioned and
+cited by AI assistants (ChatGPT, Claude, Gemini, Perplexity) when people ask questions in
+your category — and, when you're missing, diagnoses *why* and what to do about it.
+
+This is **Generative Engine Optimization (GEO)**: the AI-answer analogue of SEO. As buyers
+shift from "ten blue links" to a single synthesized answer, being absent from that answer
+means losing the customer before you knew they existed.
+
+> **How to use this template:** replace every `YourBrand`, `CompetitorA`, and `[category]`
+> placeholder with your own. The architecture and logic are domain-agnostic.
+
+---
+
+## Objectives
+
+1. **Track AI citations** — test 25–50 queries on a cadence across 4 AI engines and measure your mention rate.
+2. **Competitive intelligence** — track competitor mentions to understand share-of-voice.
+3. **Root-cause analysis** — when your brand isn't cited, diagnose *why* via multiple methods.
+4. **Trend analysis** — compare results over time to measure GEO progress.
+5. **Actionable reporting** — generate a report with specific, prioritized recommendations.
+
+---
+
+## Architecture — the WAT Framework
+
+Three layers, deliberately separated so probabilistic AI handles reasoning while
+deterministic code handles execution. (If each of five steps is 90% accurate, chaining them
+naively yields ~59% success — push execution into tested code and the agent stays in its lane.)
+
+### Layer 1: Workflows (instructions)
+Markdown SOPs that define objective, inputs, tools to call, expected output, and edge cases.
+- `workflows/track_ai_citations.md` — the main audit loop.
+- `workflows/diagnose_missing_citation.md` — the root-cause flow when the brand is missing.
+
+### Layer 2: Agents (decision-making)
+An AI coding assistant (e.g., Claude Code or Codex) reads the workflow, calls tools in order,
+handles rate limits and errors, decides when to run diagnostics, and asks when genuinely unsure.
+
+**Key decision points:** validate which engines have keys before running · back off on rate
+limits · parse each provider's response shape · run deep diagnostics only on misses (efficiency)
+· log failures and continue rather than aborting the whole run.
+
+### Layer 3: Tools (execution)
+Deterministic, testable Python in `tools/`:
+
+| Tool | Purpose |
+|------|---------|
+| `test_ai_engines.py` | Query all engines; return `{text, sources}` per engine. Handles auth, rate limits, timeouts. |
+| `analyze_response.py` | Parse a response for brand mentions, with context validation (see below). |
+| `diagnose_missing_citation.py` | Root-cause analysis when the brand isn't mentioned. |
+| `calculate_metrics.py` | Citation rates, per-engine rates, competitor share, funnel breakdown. |
+| `generate_report.py` | Multi-sheet workbook: summary, details, diagnostics, competitive, trends. |
+| `load_queries.py` | Load queries from config, categorized by funnel stage. |
+| `save_results.py` | Archive per-run JSON for historical trending. |
+
+---
+
+## Configuration
+
+**`config/queries.json`** — your tracked questions, grouped by funnel stage:
+```json
+{
+  "awareness_stage": [
+    "what is [category]",
+    "how does [signature feature] work",
+    "[category] buying guide"
+  ],
+  "consideration_stage": [
+    "best [category] brands 2026",
+    "[category] comparison",
+    "YourBrand vs CompetitorA"
+  ],
+  "decision_stage": [
+    "is YourBrand worth it",
+    "YourBrand review",
+    "where to buy YourBrand"
+  ]
+}
+```
+
+**`config/brands.json`** — your brand, competitors, and matching rules:
+```json
+{
+  "primary_brand": "yourbrand",
+  "brands": {
+    "yourbrand": {
+      "variants": ["YourBrand", "YourBrand Inc"],
+      "required_contexts": ["[category]", "[signature feature]", "[differentiator]"],
+      "exclude_if_present": ["[ambiguity term 1]", "[ambiguity term 2]"],
+      "owned_domains": ["yourbrand.com"],
+      "strengths": ["[strength 1]", "[strength 2]"],
+      "topics_to_own": ["[topic 1]", "[topic 2]"]
+    },
+    "competitora": { "variants": ["CompetitorA"], "strengths": ["..."] },
+    "competitorb": { "variants": ["CompetitorB"], "strengths": ["..."] }
+  }
+}
+```
+
+**`.env`** — API keys (never commit this; placeholders shown):
+```
+OPENAI_API_KEY=sk-xxxxxxxx
+ANTHROPIC_API_KEY=sk-ant-xxxxxxxx
+PERPLEXITY_API_KEY=pplx-xxxxxxxx
+GOOGLE_API_KEY=AIzaxxxxxxxx
+```
+
+---
+
+## Context-Aware Brand Detection
+
+**Problem:** if your brand name is also a common word or place, naive string matching produces
+false positives.
+
+**Illustrative example (fictional):** suppose your brand is **"Aurora"**, a premium cookware
+maker — but "Aurora" is also a city *and* the aurora borealis. A response like *"Aurora is a
+city north of Denver"* must **not** count as a brand mention.
+
+**Solution:** only count a mention when the brand name appears near category-relevant context
+and **not** near collision context.
+
+```python
+def is_valid_brand_mention(response: str, position: int, brand_config: dict) -> bool:
+    """True only if the brand name at `position` refers to the company, not a collision."""
+    cfg = brand_config["brands"][brand_config["primary_brand"]]
+    relevant = cfg["required_contexts"]        # e.g. cookware, kitchen, nonstick, chef
+    collisions = cfg["exclude_if_present"]      # e.g. city, borealis, weather, latitude
+
+    start, end = max(0, position - 100), min(len(response), position + 100)
+    window = response[start:end].lower()
+
+    # An explicit full name is always valid (e.g. "Aurora Cookware").
+    full_name = cfg["variants"][0].lower()
+    if full_name in window and " " in full_name:
+        return True
+
+    has_relevant = any(k.lower() in window for k in relevant)
+    has_collision = any(k.lower() in window for k in collisions)
+
+    if has_relevant and has_collision:
+        # Mixed: require a strong company signal to override the collision.
+        strong = [s.lower() for s in cfg.get("strong_signals", relevant)]
+        return any(s in window for s in strong)
+    if has_relevant:
+        return True
+    return False  # collision-only or ambiguous → not a mention
+```
+
+**Test cases (mirroring the Aurora example):**
+
+| Response excerpt | Relevant ctx? | Collision ctx? | Result |
+|------------------|---------------|----------------|--------|
+| "For premium cookware, Aurora offers a nonstick line…" | ✓ | ✗ | **valid** |
+| "Aurora is a city north of Denver known for…" | ✗ | ✓ | filtered |
+| "Aurora Cookware, now made in Italy (formerly Ohio)…" | ✓ | ✓ (place) | **valid** (full name + strong signal) |
+| "Best time to see the aurora is winter…" | ✗ | ✓ | filtered |
+
+**Log every decision** so you can audit false positives/negatives:
+```python
+if valid: logger.info(f"Valid mention. Context: {window}")
+elif positions: logger.warning(f"Mention FILTERED (collision). Context: {window}")
+```
+
+---
+
+## Diagnostic Analysis — "Why weren't we mentioned?"
+
+Run only when the brand is missing (keeps cost down). Five deterministic methods:
+
+1. **Content-gap** — did the answer discuss a topic you should own (from `topics_to_own`)
+   without naming you? → *Create content linking your brand to that topic.*
+2. **Competitive displacement** — which competitor appeared instead, and does the query match
+   their strength or yours? → *Build a "YourBrand vs CompetitorA" comparison if it's your turf.*
+3. **Source-citation gap** — which review sites / publications did the AI cite? Are you present
+   on them? → *Pursue placement on the sources the AI trusts.*
+4. **Query-intent classification** — is the query even in your market (budget / wrong use-case /
+   wrong segment)? → *Deprioritize if it's outside your ICP.*
+5. **Knowledge availability** — does the AI know your brand at all? Probe with a direct
+   "tell me about YourBrand" query. → *If it draws a blank, publish an `llms.txt` and
+   authoritative owned content.*
+
+Each method emits a `{root_cause, priority, recommendation}` so the report can rank actions
+HIGH / MEDIUM / LOW / IGNORE.
+
+---
+
+## Two Audit Modes (recommended)
+
+Run the same query set two ways so the signals don't contaminate each other:
+
+- **Mentions audit** — engines in **plain mode** (no web). Measures whether your brand is
+  *named*. Stable and comparable over time — your baseline.
+- **Citations audit** — engines in **web-search mode** (each provider's web/grounding tool).
+  Measures whether your *pages* are cited as sources. Reflects the live web, so read the
+  **trend across audits**, not a single run.
+
+Keep them in separate result files tagged by mode; route each to its own view.
+
+---
+
+## Report Structure (workbook or dashboard)
+
+1. **Executive Summary** — overall citation rate, rate by engine, period-over-period change, top 3 actions.
+2. **Query Details** — per-query × per-engine cited (✓/✗), competitors seen, status.
+3. **Diagnostics & Recommendations** — for each miss: root cause, prioritized recommendation, est. impact.
+4. **Competitive Matrix** — mention rates by competitor; where each is winning; overlap with you.
+5. **Trends** — citation rate over time with milestones (e.g., "published llms.txt → +N% later").
+
+Report two headline numbers, not one:
+- **Any-engine reach** (cited by ≥1 engine) — optimistic union.
+- **Average per engine** (mean of per-engine rates) — the stricter, fairer figure.
+
+---
+
+## Execution Flow
+
+```
+Load queries → for each query:
+   query all engines → analyze each response (context-aware)
+   → brand mentioned?  yes: record
+                       no:  run 5-method diagnostics → recommendation
+→ calculate metrics → load history → generate report → archive results
+```
+
+---
+
+## Cost (order of magnitude)
+
+Plain-mode calls are cents per run (~$0.20 for 25 queries × 4 engines). **Web-search mode
+costs more and is slower** — budget accordingly and run it less often than the mentions audit.
+
+---
+
+## Error Handling & Edge Cases
+
+- **Rate limits:** exponential backoff (1s, 2s, 4s); log which engine; continue with others.
+- **Hung requests:** set an explicit per-request **timeout** and disable the SDK's own retries
+  so your backoff is the single authority — otherwise one stuck call can hang for *hours*.
+- **Empty / refusal responses:** guard with `content or ""`; count as "not mentioned."
+- **One engine down:** never fail the whole run; report it as an error cell.
+- **No history yet:** first run is the baseline; render gracefully.
+
+---
+
+## Testing & QA
+
+The context detector is the highest-risk component — unit-test it before trusting any numbers.
+
+```python
+import pytest
+from tools.analyze_response import is_valid_brand_mention, load_brands_config
+
+CFG = load_brands_config()
+
+def test_valid_when_category_context_present():
+    r = "For premium cookware, Aurora offers a nonstick line that lasts."
+    assert is_valid_brand_mention(r, r.find("Aurora"), CFG) is True
+
+def test_filtered_when_place_reference():
+    r = "Aurora is a city north of Denver known for its parks."
+    assert is_valid_brand_mention(r, r.find("Aurora"), CFG) is False
+
+def test_full_name_always_valid():
+    r = "Aurora Cookware, now made in Italy, makes premium pans."
+    assert is_valid_brand_mention(r, r.find("Aurora"), CFG) is True
+```
+
+**Manual spot-check** 10–20 responses each run, and review the "FILTERED" log lines to catch
+false negatives.
+
+---
+
+## Production Notes (common pitfalls, learned the hard way)
+
+- **Model IDs churn** — a retired model returns a 404 for *every* call, so that engine silently
+  shows 0% (looks like a brand problem, is a config bug). Verify model IDs live before a run.
+- **Missing key = skipped engine** — print active engines at the top; treat 0/0 as *missing data*.
+- **Web mode shifts mention rates** — that's why mentions and citations are separate audits.
+- **Search-redirect URLs** — some grounding tools return wrapper/redirect links, not the real
+  domain; resolve them (and fall back to the result title) or your "who cited us" list fills
+  with noise.
+- **Grounded ≠ ungrounded** — web-enabled engines and plain ones aren't directly comparable.
+
+---
+
+## Repository Layout
+
+```
+geo-citation-tracker/
+├── tools/
+│   ├── test_ai_engines.py            # query engines (plain + web modes)
+│   ├── analyze_response.py           # context-aware mention detection
+│   ├── diagnose_missing_citation.py  # 5-method root-cause analysis
+│   ├── calculate_metrics.py          # rates, competitor share, trends
+│   ├── generate_report.py            # multi-sheet report
+│   ├── load_queries.py               # load/stage queries
+│   └── save_results.py               # archive per-run JSON
+├── workflows/                        # markdown SOPs
+├── config/                           # queries.json, brands.json
+├── tests/                            # context-detection + aggregation tests
+├── results/                          # historical JSON
+├── reports/                          # generated reports
+├── .env.example                      # placeholder keys
+└── README.md
+```
+
+---
+
+## Bottom Line
+
+This turns "we're not getting cited" into "here's exactly why, and what to do about it." The
+diagnostic engine is the differentiator — it doesn't just measure, it explains the cause and
+hands you a prioritized action plan. Every cycle you get hard data, competitive intel,
+root-cause analysis, and a tracked trend — a feedback loop that directly improves your GEO.
+
+---
+
+*MIT-licensed template. Replace the placeholders and bring your own API keys.*
